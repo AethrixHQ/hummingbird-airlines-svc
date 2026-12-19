@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using Hummingbird.Airlines.Backend.Domain;
 using Hummingbird.Airlines.Backend.Storage;
 using HotChocolate;
+using HotChocolate.Execution;
 using HotChocolate.Types;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -50,16 +51,28 @@ public sealed class Subscription
     /// supported via sinceSeq (same semantics as the SSE Last-Event-ID: lower bound clamped
     /// to the clock origin, and replay history is only meaningful with the unchanged speed).
     /// </summary>
-    // SubscribeAndResolve marks "the resolver returns the event stream itself" - exactly this
-    // scenario (a clock-derived stream without topics). SubscribeAttribute alone expects the
-    // topic/message pattern, which does not fit a pure function of a virtual clock.
-    #pragma warning disable CS0618 // HotChocolate 15: SubscribeAndResolve is deprecated but still the stream-self API
-    [SubscribeAndResolve]
-    #pragma warning restore CS0618
-    public async IAsyncEnumerable<BagClaimEvent> BagClaimEvents(
+    // HotChocolate 16 removed SubscribeAndResolve; the stream-self subscription is expressed as
+    // a custom subscribe resolver returning the clock-derived ISourceStream, while this method
+    // resolves each event message. No topic/pub-sub provider is involved.
+    [Subscribe(With = nameof(SubscribeToBagClaimEvents))]
+    public BagClaimEvent BagClaimEvents(
+        [EventMessage] BagClaimEvent message,
+        int speed = 60,
+        long sinceSeq = 0) => message;
+
+    public ValueTask<ISourceStream<BagClaimEvent>> SubscribeToBagClaimEvents(
         [Service] BaggageClaimBoard board,
         int speed = 60,
         long sinceSeq = 0,
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult<ISourceStream<BagClaimEvent>>(
+            new AsyncEnumerableSourceStream<BagClaimEvent>(
+                StreamBagClaimEvents(board, speed, sinceSeq, cancellationToken)));
+
+    private static async IAsyncEnumerable<BagClaimEvent> StreamBagClaimEvents(
+        BaggageClaimBoard board,
+        int speed,
+        long sinceSeq,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var wallSpeed = SimClock.ClampSpeed(speed);
@@ -93,6 +106,19 @@ public sealed class Subscription
 
             lastMs = Math.Max(lastMs, toMs);
         }
+    }
+
+    private sealed class AsyncEnumerableSourceStream<T>(IAsyncEnumerable<T> events) : ISourceStream<T>
+    {
+        public IAsyncEnumerable<T> ReadEventsAsync() => events;
+
+        async IAsyncEnumerable<object> ISourceStream.ReadEventsAsync()
+        {
+            await foreach (var item in events.ConfigureAwait(false))
+                yield return item!;
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
 
